@@ -20,6 +20,10 @@ type typeQueryParams struct {
 	shouldGetAllProps  bool
 	shouldGetUserProps bool
 	shouldRecurse      bool
+	// shouldSkipUnsupportedSnapshots allows callers that only want snapshots as
+	// a side effect of listing a dataset to continue with the dataset results
+	// when the server cannot answer the snapshot query.
+	shouldSkipUnsupportedSnapshots bool
 }
 
 type typeQueryResponse struct {
@@ -60,7 +64,23 @@ func QueryApi(api core.Session, category string, entries, entryTypes, propsList 
 	DebugJson(query)
 
 	data, err := core.ApiCall(api, endpoint, defaultCallTimeout, query)
+	usedResourceSnapshotApi := false
+	if err != nil && endpoint == "zfs.snapshot.query" && len(entries) > 0 && isMissingApiMethodError(err) {
+		// TrueNAS 26+ removed the zfs.snapshot.* API. Fall back to the
+		// zfs.resource.snapshot.* API, which has a different request shape.
+		resourceQuery, buildErr := makeResourceSnapshotQuery(entries, entryTypes, propsList, params)
+		if buildErr != nil {
+			return response, buildErr
+		}
+
+		data, err = core.ApiCall(api, "zfs.resource.snapshot.query", defaultCallTimeout, []interface{}{resourceQuery})
+		usedResourceSnapshotApi = true
+	}
 	if err != nil {
+		if usedResourceSnapshotApi && params.shouldSkipUnsupportedSnapshots {
+			DebugString("Skipping snapshots: server rejected zfs.resource.snapshot.query: " + err.Error())
+			return response, nil
+		}
 		return response, err
 	}
 
@@ -77,6 +97,9 @@ func QueryApi(api core.Session, category string, entries, entryTypes, propsList 
 	resultsList, errMsg := core.ExtractJsonArrayOfMaps(responseMap, "result")
 	if errMsg != "" {
 		return response, errors.New("API response results: " + errMsg)
+	}
+	if usedResourceSnapshotApi {
+		resultsList = normalizeResourceSnapshotResults(resultsList, entries)
 	}
 	if len(resultsList) == 0 {
 		DebugString("resultsList was empty")
@@ -146,6 +169,85 @@ func QueryApi(api core.Session, category string, entries, entryTypes, propsList 
 		strKeys:    outputMapStrKeys,
 	}
 	return response, nil
+}
+
+// isMissingApiMethodError reports whether the server rejected an API call
+// because the method does not exist (JSON-RPC -32601).
+func isMissingApiMethodError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "Method does not exist") || strings.Contains(msg, "-32601")
+}
+
+// makeResourceSnapshotQuery converts the legacy zfs.snapshot.query request
+// into the zfs.resource.snapshot.query request shape introduced with TrueNAS 26.
+func makeResourceSnapshotQuery(entries, entryTypes []string, propsList []string, params typeQueryParams) (map[string]interface{}, error) {
+	paths := make([]string, 0, len(entries))
+	seen := make(map[string]bool, len(entries))
+	for i, entry := range entries {
+		entryType := ""
+		if i < len(entryTypes) {
+			entryType = entryTypes[i]
+		}
+
+		path := entry
+		if at := strings.Index(path, "@"); at >= 0 {
+			path = path[:at]
+		} else if entryType == "snapshot_name" {
+			// A bare snapshot name carries no dataset, and the resource API
+			// needs dataset paths.
+			return nil, fmt.Errorf("cannot query snapshot %q without its dataset on this server", entry)
+		}
+
+		if path == "" || seen[path] {
+			continue
+		}
+		seen[path] = true
+		paths = append(paths, path)
+	}
+
+	query := map[string]interface{}{
+		"paths":               paths,
+		"recursive":           params.shouldRecurse,
+		"get_user_properties": params.shouldGetUserProps,
+	}
+
+	if propsList != nil {
+		query["properties"] = propsList
+	} else if params.shouldGetAllProps {
+		// The resource API has no "all properties" sentinel, so request the
+		// properties the legacy API returned most often.
+		query["properties"] = []string{"type", "creation", "used", "referenced", "compressratio", "createtxg", "guid", "objsetid"}
+	}
+
+	return query, nil
+}
+
+// normalizeResourceSnapshotResults adapts zfs.resource.snapshot.query entries
+// to the shape the rest of the tool expects. The resource API identifies
+// snapshots by name rather than the legacy id field.
+func normalizeResourceSnapshotResults(results []map[string]interface{}, entries []string) []map[string]interface{} {
+	exactNames := make(map[string]bool)
+	for _, entry := range entries {
+		if strings.Contains(entry, "@") {
+			exactNames[entry] = true
+		}
+	}
+
+	normalized := make([]map[string]interface{}, 0, len(results))
+	for _, result := range results {
+		name, _ := result["name"].(string)
+		if len(exactNames) > 0 && !exactNames[name] {
+			continue
+		}
+		if _, exists := result["id"]; !exists && name != "" {
+			result["id"] = name
+		}
+		normalized = append(normalized, result)
+	}
+	return normalized
 }
 
 func MergeResponseInto(dst *typeQueryResponse, src *typeQueryResponse) {
