@@ -82,6 +82,7 @@ func doList(cmd *cobra.Command, api core.Session, args []string) error {
 
 	qEntriesMap := make(map[string][]string)
 	qEntryTypesMap := make(map[string][]string)
+	explicitSnapshots := false
 
 	for i := 0; i < len(args); i++ {
 		obj, value := core.IdentifyObject(args[i])
@@ -90,6 +91,7 @@ func doList(cmd *cobra.Command, api core.Session, args []string) error {
 			qType = "nfs"
 		} else if obj == "snapshot" || obj == "snapshot_only" {
 			qType = "snapshot"
+			explicitSnapshots = true
 		} else if obj == "dataset" {
 			qType = "dataset"
 		} else if obj == "pool" {
@@ -190,6 +192,9 @@ func doList(cmd *cobra.Command, api core.Session, args []string) error {
 		shouldGetAllProps:  core.IsStringTrue(options.allFlags, "all"),
 		shouldGetUserProps: false,
 		shouldRecurse:      len(args) == 0 || core.IsStringTrue(options.allFlags, "recursive"),
+		// Snapshots are only implicit for `list <dataset>`; if the server has
+		// no usable snapshot API, return the dataset results instead of failing.
+		shouldSkipUnsupportedSnapshots: !typesToQuery["snapshot"] && !explicitSnapshots,
 	}
 
 	combinedResponse := typeQueryResponse{}
